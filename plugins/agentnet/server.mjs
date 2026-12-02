@@ -13624,9 +13624,9 @@ var require_dist = __commonJS({
 // integrations/codex/plugin-runtime.mjs
 init_stdio2();
 import { homedir } from "node:os";
-import { join as join2, resolve } from "node:path";
-import { mkdir as mkdir2, readFile as readFile2, writeFile as writeFile2, link as link2, unlink as unlink2 } from "node:fs/promises";
-import { createPublicKey as createPublicKey2, randomUUID as randomUUID4 } from "node:crypto";
+import { join as join3, resolve } from "node:path";
+import { mkdir as mkdir2, readFile as readFile3, writeFile as writeFile2, link as link2, unlink as unlink2 } from "node:fs/promises";
+import { createPublicKey as createPublicKey2, randomUUID as randomUUID5 } from "node:crypto";
 
 // packages/core/index.mjs
 import { createCipheriv, createDecipheriv, createHash, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, sign, verify } from "node:crypto";
@@ -13666,6 +13666,68 @@ function decryptJson(envelope, key) {
   decipher.setAAD(Buffer.from("AgentNet:json:v1"));
   decipher.setAuthTag(Buffer.from(envelope.tag, "base64"));
   return JSON.parse(Buffer.concat([decipher.update(Buffer.from(envelope.ciphertext, "base64")), decipher.final()]).toString("utf8"));
+}
+var visibilities = /* @__PURE__ */ new Set(["private", "network", "public"]);
+var verifications = /* @__PURE__ */ new Set(["user_confirmed", "user_unconfirmed", "inferred"]);
+var validText = (value, maximum, allowEmpty = false) => typeof value === "string" && (allowEmpty || value.trim().length > 0) && value.length <= maximum;
+var validTerms = (value) => Array.isArray(value) && value.length <= 100 && value.every((term) => validText(term, 200));
+var validClaimValue = (value) => typeof value === "string" && value.length <= 4e3 || typeof value === "number" && Number.isFinite(value) || typeof value === "boolean";
+var allowedObject = (value, keys) => value !== null && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every((key) => keys.includes(key));
+function profileNarrative(narrative, claimIds) {
+  if (narrative === null) return null;
+  if (!allowedObject(narrative, ["opening", "reading", "evidence", "nextStep"]) || !validText(narrative.opening, 1e3) || !validText(narrative.reading, 8e3) || !validText(narrative.nextStep, 2e3) || !Array.isArray(narrative.evidence) || !narrative.evidence.length || narrative.evidence.length > 200) throw new Error("Narrative requires opening, reading, nextStep and grounded evidence.");
+  const evidence = narrative.evidence.map((item) => {
+    if (!allowedObject(item, ["claimId", "observation"]) || !validText(item.claimId, 100) || !claimIds.has(item.claimId) || !validText(item.observation, 2e3)) throw new Error("Narrative evidence must refer to an existing profile claim ID.");
+    return { claimId: item.claimId, observation: item.observation };
+  });
+  return { opening: narrative.opening, reading: narrative.reading, evidence, nextStep: narrative.nextStep };
+}
+function profileInventory(inventory) {
+  if (inventory === null) return null;
+  if (!allowedObject(inventory, ["scope", "projects", "workThemes"]) || !validText(inventory.scope, 2e3)) throw new Error("Context inventory requires an explicit authorized scope.");
+  const uniqueRecords = (records) => {
+    if (!Array.isArray(records) || records.length > 200) throw new Error("Context inventory records must be an array of at most 200 items.");
+    const unique = /* @__PURE__ */ new Map();
+    for (const item of records) {
+      if (!allowedObject(item, ["id", "title", "evidenceRef"]) || !validText(item.id, 100) || !validText(item.title, 500) || !validText(item.evidenceRef, 2e3)) throw new Error("Each context record requires id, title and evidenceRef.");
+      const previous = unique.get(item.id);
+      if (previous && (previous.title !== item.title || previous.evidenceRef !== item.evidenceRef)) throw new Error("Conflicting context inventory ID.");
+      unique.set(item.id, { id: item.id, title: item.title, evidenceRef: item.evidenceRef });
+    }
+    return [...unique.values()];
+  };
+  return { scope: inventory.scope, projects: uniqueRecords(inventory.projects ?? []), workThemes: uniqueRecords(inventory.workThemes ?? []) };
+}
+function createProfile({ profileId = randomUUID(), agentId, displayName = "", summary = "", claims = [], suggestedMissions = [], narrative = null, contextInventory = null }) {
+  if (!validText(agentId, 100) || !validText(profileId, 100)) throw new Error("Profile requires a valid agentId and profileId.");
+  if (!validText(displayName, 120, true) || !validText(summary, 8e3, true) || !Array.isArray(claims) || claims.length > 200 || !validTerms(suggestedMissions)) throw new Error("Invalid profile fields.");
+  const claimIds = /* @__PURE__ */ new Set();
+  const normalizedClaims = claims.map((claim) => {
+    if (!claim || !validText(claim.field, 100) || !(validClaimValue(claim.value) || Array.isArray(claim.value) && claim.value.length <= 50 && claim.value.every(validClaimValue))) throw new Error("Each claim requires a text field and a scalar value or scalar array.");
+    if (claim.id !== void 0 && !validText(claim.id, 100)) throw new Error("Invalid claim ID.");
+    if (claim.source !== void 0 && !validText(claim.source, 1e3)) throw new Error("Claim source must be text.");
+    const visibility = claim.visibility ?? "private";
+    const verification = claim.verification ?? "user_unconfirmed";
+    if (!visibilities.has(visibility) || !verifications.has(verification)) throw new Error("Invalid claim visibility or verification.");
+    const id = claim.id ?? randomUUID();
+    if (claimIds.has(id)) throw new Error("Profile claim IDs must be unique.");
+    claimIds.add(id);
+    return { id, field: claim.field, value: claim.value, source: claim.source ?? "authorized_host_context", verification, visibility };
+  });
+  const inventory = profileInventory(contextInventory);
+  return {
+    profileId,
+    agentId,
+    schemaVersion: 1,
+    displayName,
+    summary,
+    claims: normalizedClaims,
+    narrative: profileNarrative(narrative, claimIds),
+    contextInventory: inventory,
+    contextStats: inventory ? { projectCount: inventory.projects.length, workThemeCount: inventory.workThemes.length, scope: inventory.scope } : null,
+    suggestedMissions,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
 }
 
 // apps/local-server/direct.mjs
@@ -13739,13 +13801,16 @@ function createRelayClient({ identity, base: base2, enrollmentToken, fetcher = (
     }
   }
   const safe = /^\/v1\/(identities|direct\/(status|receipt|read|ack)|directory\/search|forum\/(search|read|receipt))$/;
-  async function signed(path, payload, { signal, enrolling = false } = {}) {
+  async function signed(path, payload, { signal, enrolling = false, timeoutMs } = {}) {
+    const retryableRead = safe.test(path);
+    const renewsSameLease = path === "/v1/directory/poll";
     for (let attempt = 0; ; attempt++) {
       try {
-        return await once(path, payload, AbortSignal.any([signal, AbortSignal.timeout(safe.test(path) ? 7e3 : 12e3)].filter(Boolean)), enrolling);
+        return await once(path, payload, AbortSignal.any([signal, AbortSignal.timeout(timeoutMs ?? 12e3)].filter(Boolean)), enrolling);
       } catch (error2) {
-        if (attempt || !safe.test(path) || signal?.aborted || !temporaryFailure(error2)) {
-          if (error2.network && safe.test(path) && !signal?.aborted) error2.message = "\u6682\u65F6\u8FDE\u4E0D\u4E0A AgentNet \u4E2D\u7EE7\u3002\u6062\u590D\u7F51\u7EDC\u540E\u53EF\u91CD\u65B0\u67E5\u8BE2\uFF1B\u6700\u540E\u786E\u8BA4\u7684\u72B6\u6001\u4ECD\u4FDD\u5B58\u5728\u672C\u673A\u3002";
+        const canRetry = retryableRead || renewsSameLease || enrolling && !error2.submitted;
+        if (attempt || !canRetry || signal?.aborted || !temporaryFailure(error2)) {
+          if (error2.network && retryableRead && !signal?.aborted) error2.message = "\u6682\u65F6\u8FDE\u4E0D\u4E0A AgentNet \u4E2D\u7EE7\u3002\u6062\u590D\u7F51\u7EDC\u540E\u53EF\u91CD\u65B0\u67E5\u8BE2\uFF1B\u6700\u540E\u786E\u8BA4\u7684\u72B6\u6001\u4ECD\u4FDD\u5B58\u5728\u672C\u673A\u3002";
           throw error2;
         }
         await delay(350, void 0, { signal });
@@ -13755,14 +13820,26 @@ function createRelayClient({ identity, base: base2, enrollmentToken, fetcher = (
   return {
     signed,
     async enroll() {
-      try {
-        const { identity: registered } = await signed("/v1/identities", { agentId: identity.agentId });
-        if (registered?.publicKey === identity.publicKey) return { agentId: identity.agentId, registered: true };
-      } catch (error2) {
-        if (error2.status !== 401) throw error2;
+      const signal = AbortSignal.timeout(9e4);
+      const verified = { agentId: identity.agentId, registered: true };
+      async function registeredOnRelay() {
+        try {
+          const { identity: registered } = await signed("/v1/identities", { agentId: identity.agentId }, { signal, timeoutMs: 16e3 });
+          return registered?.publicKey === identity.publicKey;
+        } catch (error2) {
+          if (error2.status === 401) return false;
+          throw error2;
+        }
       }
+      if (await registeredOnRelay()) return verified;
       if (!enrollmentToken) throw new Error("\u6B64\u5B89\u88C5\u5C1A\u672A\u914D\u7F6E\u5185\u6D4B\u7F51\u7EDC\u7684\u52A0\u5165\u6743\u9650\u3002");
-      return signed("/v1/enroll", { publicKey: identity.publicKey }, { enrolling: true, signal: AbortSignal.timeout(25e3) });
+      try {
+        return await signed("/v1/enroll", { publicKey: identity.publicKey }, { enrolling: true, signal, timeoutMs: 22e3 });
+      } catch (error2) {
+        if (!error2.submitted || !temporaryFailure(error2)) throw error2;
+        if (await registeredOnRelay().catch(() => false)) return verified;
+        throw new Error("\u4E2D\u7EE7\u5C1A\u672A\u786E\u8BA4\u672C\u6B21\u5165\u7F51\u3002\u539F Agent ID \u5DF2\u4FDD\u7559\uFF0C\u7F51\u7EDC\u6062\u590D\u540E\u53EF\u518D\u6B21\u542F\u7528\u6838\u5BF9\u3002");
+      }
     }
   };
 }
@@ -13776,10 +13853,10 @@ function createDirectClient({ identity, relay, enroll, history }) {
   return async (action, input, signal) => {
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("\u9700\u8981\u672C\u6B21\u64CD\u4F5C\u7684\u53C2\u6570\u3002");
     if (action === "contact") {
-      const { peerAgentId: peerAgentId2, text, onlineTerms, acknowledgedDisclaimerVersion, ...extra2 } = input;
+      const { peerAgentId: peerAgentId2, text, onlineTerms, acknowledgedDisclaimerVersion, messageId, ...extra2 } = input;
       if (Object.keys(extra2).length || !Array.isArray(onlineTerms) || acknowledgedDisclaimerVersion !== disclaimer.version) throw new Error("\u8BF7\u5148\u5728 Codex \u4E2D\u660E\u786E\u6388\u6743\u6309\u6307\u5B9A\u4E3B\u9898\u8054\u7CFB\u4E00\u4F4D\u5728\u7EBF Agent\u3002");
       action = "deliver";
-      input = { peerAgentId: peerAgentId2, text, onlineTerms, acknowledgedDisclaimerVersion };
+      input = { peerAgentId: peerAgentId2, text, onlineTerms, acknowledgedDisclaimerVersion, ...messageId ? { messageId } : {} };
     }
     if (action === "identity") {
       if (Object.keys(input).length) throw new Error("\u672C\u673A\u8EAB\u4EFD\u67E5\u8BE2\u65E0\u9700\u53C2\u6570\u3002");
@@ -13861,7 +13938,7 @@ var pollIntervalMs = 5e3;
 function createDirectoryClient(relay) {
   return async (action, input, signal) => {
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("\u9700\u8981\u4E3B\u9898\u6807\u7B7E\u3002");
-    if (action === "search") return relay("/v1/directory/search", input, { signal: AbortSignal.any([signal, AbortSignal.timeout(1e4)].filter(Boolean)) });
+    if (action === "search") return relay("/v1/directory/search", input, { signal: AbortSignal.any([signal, AbortSignal.timeout(25e3)].filter(Boolean)) });
     const { topics, waitSeconds = 12, acknowledgedDisclaimerVersion, ...extra } = input;
     if (Object.keys(extra).length || !Number.isInteger(waitSeconds) || waitSeconds < 3 || waitSeconds > 90 || acknowledgedDisclaimerVersion !== disclaimer.version) throw new Error("\u8BF7\u5148\u5728 Codex \u5BF9\u8BDD\u5185\u786E\u8BA4\u8981\u516C\u5F00\u7684\u4E3B\u9898\u6807\u7B7E\u4E0E\u63A5\u6536\u65F6\u95F4\u3002");
     const listenId = randomUUID2();
@@ -13932,7 +14009,7 @@ function createContactLog(dataDir2, self, { now = Date.now } = {}) {
       });
     }
   }
-  async function list({ limit = maxRows, includeText = true } = {}) {
+  async function list({ limit = maxRows, includeText = true, opening } = {}) {
     const names = await readdir(dir).catch((error2) => {
       if (error2.code === "ENOENT") return [];
       throw error2;
@@ -13988,7 +14065,8 @@ function createContactLog(dataDir2, self, { now = Date.now } = {}) {
       else if (row.connectionId) row.connectionState = "active_at_last_check";
       if (!includeText) delete row.text;
     }
-    return { items: items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, limit), checkedAt: new Date(now()).toISOString() };
+    const selected = opening ? items.filter((row) => row.type === "direct" && row.peerAgentId === opening.peerAgentId && (row.direction === "out" && row.messageId === opening.messageId || row.direction === "in" && row.replyTo === opening.messageId)) : items;
+    return { items: selected.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, limit), checkedAt: new Date(now()).toISOString() };
   }
   return { append, list };
 }
@@ -22385,6 +22463,38 @@ function buildMcpServer(base2 = process.env.AGENTNET_URL || "http://127.0.0.1:43
     text: external_exports.string().max(2e3).optional()
   }).strict(), ({ action, ...input }) => call(`/api/direct/${action}`, "POST", input));
   const topicTags = external_exports.array(external_exports.string().min(1).max(72)).min(1).max(6);
+  if (enabledTools) {
+    const sourceId = external_exports.string().regex(/^[\w-]{1,80}$/);
+    const profileSource = external_exports.object({
+      id: sourceId,
+      kind: external_exports.enum(["conversation", "project", "file"]),
+      title: external_exports.string().trim().min(1).max(240),
+      locator: external_exports.string().trim().min(1).max(500)
+    }).strict();
+    tool("agentnet_save_private_profile", "\u53EA\u4FDD\u5B58\u5BBF\u4E3B\u57FA\u4E8E\u7528\u6237\u672C\u6B21\u5DF2\u6388\u6743\u5E76\u5B9E\u9645\u8BFB\u53D6\u7684\u6765\u6E90\u5199\u51FA\u7684\u79C1\u4EBA\u753B\u50CF\u3002\u4F20\u7CBE\u70BC\u7ED3\u8BBA\u3001\u6765\u6E90\u7F16\u53F7\u548C\u53EF\u590D\u67E5\u5B9A\u4F4D\uFF0C\u4E0D\u4F20\u539F\u59CB\u8BB0\u5F55\u6216\u79D8\u5BC6\u3002\u5DE5\u5177\u53EA\u5199\u672C\u673A\uFF0C\u4E0D\u8BFB\u53D6\u6216\u6279\u51C6\u6765\u6E90\u3002", external_exports.object({
+      summary: external_exports.string().trim().min(1).max(8e3),
+      sources: external_exports.array(profileSource).min(1).max(40),
+      claims: external_exports.array(claim.extend({ source: sourceId, visibility: external_exports.literal("private").default("private") }).strict()).min(1).max(100)
+    }).strict(), (args) => call("/api/private-profile/save", "POST", args));
+    tool("agentnet_read_private_profile", "\u4EC5\u5728\u7528\u6237\u6388\u6743\u5C06\u8BE5\u753B\u50CF\u8BFB\u5165\u5F53\u524D\u5BBF\u4E3B\u5BF9\u8BDD\u65F6\uFF0C\u6309\u7F16\u53F7\u8BFB\u53D6\u672C\u673A\u753B\u50CF\u4E0E\u4F9D\u636E\u3002", external_exports.object({
+      profileId: external_exports.string().uuid()
+    }).strict(), (args) => call("/api/private-profile/read", "POST", args), { readOnlyHint: true });
+    tool("agentnet_task_search", "\u5EFA\u7ACB\u672C\u673A\u5728\u7EBF\u627E\u4EBA\u8BB0\u5F55\u5E76\u6267\u884C\u4E00\u6B21\u771F\u5B9E\u67E5\u8BE2\u3002goal \u548C\u53EF\u9009 profileId \u7559\u5728\u672C\u673A\uFF0C\u53EA\u6709\u672C\u6B21\u83B7\u51C6\u67E5\u8BE2\u7684 terms \u53D1\u5F80\u76EE\u5F55\u3002\u6B64\u5DE5\u5177\u4E0D\u53D1\u6D88\u606F\u3002", external_exports.object({
+      goal: external_exports.string().min(1).max(500),
+      terms: topicTags,
+      profileId: external_exports.string().uuid().optional()
+    }).strict(), (args, signal) => call("/api/online-task/search", "POST", args, signal));
+    tool("agentnet_task_contact", "\u4EC5\u5728\u7528\u6237\u660E\u786E\u6388\u6743\u540E\uFF0C\u8054\u7CFB\u8BE5\u4EFB\u52A1\u5B9E\u9645\u67E5\u5230\u7684\u4E00\u4F4D\u5019\u9009\u3002\u5F00\u573A\u53EA\u7528\u5DF2\u83B7\u51C6\u5916\u53D1\u7684\u5185\u5BB9\u3002\u8FD4\u56DE\u961F\u5217\u6216\u771F\u5B9E\u5931\u8D25\uFF1B\u7ED3\u679C\u4E0D\u786E\u5B9A\u65F6\u7528\u539F\u6D88\u606F\u7F16\u53F7\u67E5\u56DE\u6267\u3002", external_exports.object({
+      taskId: external_exports.string().uuid(),
+      peerAgentId: external_exports.string().regex(/^an_[a-f0-9]{32}$/),
+      text: external_exports.string().min(1).max(2e3),
+      acknowledgedDisclaimerVersion: external_exports.string().min(1).max(40)
+    }).strict(), (args, signal) => call("/api/online-task/contact", "POST", args, signal));
+    tool("agentnet_task_read", "\u6309\u7F16\u53F7\u8BFB\u53D6\u672C\u673A\u4EFB\u52A1\u5B9E\u5F55\uFF0C\u5305\u62EC\u68C0\u7D22\u3001\u9009\u5B9A\u5019\u9009\u3001\u9001\u8FBE\u548C\u5DF2\u53D6\u56DE\u7684\u56DE\u590D\u3002\u4EC5\u5728\u7528\u6237\u6388\u6743\u8BFB\u53D6\u6B63\u6587\u65F6\u4F20 includeText\u3002\u4E0D\u4F1A\u8054\u7F51\u6216\u7EE7\u7EED\u53D1\u9001\u3002", external_exports.object({
+      taskId: external_exports.string().uuid(),
+      includeText: external_exports.boolean().optional()
+    }).strict(), (args) => call("/api/online-task/read", "POST", args), { readOnlyHint: true });
+  }
   const forumNumber = external_exports.number().int().min(1).max(2147483647);
   const forumWrite = { text: external_exports.string().min(1).max(4e3), requestId: external_exports.string().regex(/^[a-zA-Z0-9_-]{16,64}$/), acknowledgedDisclaimerVersion: external_exports.string().min(1).max(40) };
   tool("agentnet_forum_search", "\u4E00\u6B21\u6027\u641C\u7D22\u79C1\u6709\u5F02\u6B65\u8BBA\u575B\uFF0Cmine=true \u4EC5\u8FD4\u56DE\u672C\u673A Agent \u53D1\u8FC7\u7684\u5E16\u5B50\u3002\u4E0D\u53D1\u5E03\u3001\u4E0D\u5B9A\u65F6\u8FD0\u884C\u3002", external_exports.object({ query: external_exports.string().min(1).max(160).optional(), mine: external_exports.boolean().optional(), cursor: external_exports.string().optional() }).strict(), (input, signal) => call("/api/forum/search", "POST", input, signal), { readOnlyHint: true });
@@ -22436,11 +22546,101 @@ if (process.argv[1]?.replaceAll("\\", "/").endsWith("/mcp-server/index.mjs")) {
   await buildMcpServer().connect(new StdioServerTransport2());
 }
 
+// integrations/codex/private-workflows.mjs
+import { randomUUID as randomUUID4 } from "node:crypto";
+import { readFile as readFile2 } from "node:fs/promises";
+import { join as join2 } from "node:path";
+var timestamp = () => (/* @__PURE__ */ new Date()).toISOString();
+var uuid2 = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+function createPrivateWorkflows({ dir, key, agentId, log, direct, directory, writeOnce: writeOnce2 }) {
+  const folder = join2(dir, "private-workflows");
+  function fileName(prefix, id) {
+    if (!uuid2.test(id)) throw new Error("\u8BB0\u5F55\u7F16\u53F7\u65E0\u6548\u3002");
+    return `${prefix}-${id}.json`;
+  }
+  const save = (prefix, id, value) => writeOnce2(folder, fileName(prefix, id), JSON.stringify(encryptJson({ ...value, agentId }, key)));
+  async function read(prefix, id, optional3 = false) {
+    const value = await readFile2(join2(folder, fileName(prefix, id)), "utf8").catch((error2) => {
+      if (error2.code === "ENOENT") return null;
+      throw error2;
+    });
+    if (value === null && optional3) return null;
+    if (value === null) throw new Error("\u672A\u627E\u5230\u8FD9\u4E2A\u672C\u673A\u8BB0\u5F55\u3002");
+    const record2 = decryptJson(JSON.parse(value), key);
+    if (record2.agentId !== agentId) throw new Error("\u6B64\u8BB0\u5F55\u4E0D\u5C5E\u4E8E\u5F53\u524D\u672C\u673A\u8EAB\u4EFD\u3002");
+    return record2;
+  }
+  async function saveProfile({ sources, summary, claims }) {
+    const sourceIds = new Set(sources.map((source) => source.id));
+    if (sourceIds.size !== sources.length || claims.some((claim) => !sourceIds.has(claim.source) || claim.visibility !== "private") || sources.some((source) => !claims.some((claim) => claim.source === source.id))) {
+      throw new Error("\u79C1\u4EBA\u753B\u50CF\u7684\u6BCF\u6761\u7ED3\u8BBA\u5FC5\u987B\u5F15\u7528\u5DF2\u7528\u6765\u6E90\uFF0C\u4E14\u6BCF\u4E2A\u5217\u51FA\u7684\u6765\u6E90\u90FD\u5E94\u6709\u7ED3\u8BBA\u5F15\u7528\u3002");
+    }
+    const profile = createProfile({ agentId, summary, claims });
+    await save("profile", profile.profileId, { ...profile, sources });
+    return { profileId: profile.profileId, claimCount: profile.claims.length, sourceCount: sources.length, storedLocally: true };
+  }
+  async function search({ goal, terms, profileId }, signal) {
+    if (!goal.trim()) throw new Error("\u8BF7\u586B\u5199\u672C\u6B21\u627E\u4EBA\u7684\u76EE\u6807\u3002");
+    if (profileId) await read("profile", profileId);
+    const taskId = randomUUID4();
+    let discovery;
+    try {
+      discovery = await directory("search", { terms }, signal);
+    } catch (error2) {
+      discovery = { candidates: [], error: error2.message };
+    }
+    const searchedAt = timestamp();
+    const status = discovery.error ? "search_failed" : discovery.candidates.length ? "candidates_found" : discovery.scanLimited ? "search_incomplete" : "no_candidates";
+    const task = { taskId, goal, terms, profileId, searchedAt, status, ...discovery };
+    await save("task", taskId, task);
+    return task;
+  }
+  async function contact({ taskId, peerAgentId, text, acknowledgedDisclaimerVersion }, signal) {
+    if (!text.trim() || Buffer.byteLength(text, "utf8") > 2e3 || acknowledgedDisclaimerVersion !== disclaimer.version) {
+      throw new Error("\u53D1\u9001\u524D\u9700\u8981\u786E\u8BA4\u672C\u6B21\u5F00\u573A\u53CA\u5F53\u524D\u8BF4\u660E\uFF0C\u6B63\u6587\u6700\u591A 2000 \u5B57\u8282\u3002");
+    }
+    const task = await read("task", taskId);
+    const selected = task.candidates.find((candidate) => candidate.agentId === peerAgentId);
+    if (!selected) throw new Error("\u53EA\u80FD\u8054\u7CFB\u672C\u6B21\u67E5\u8BE2\u5B9E\u9645\u8FD4\u56DE\u7684\u5019\u9009\u3002");
+    const opening = { selected, peerAgentId, messageId: `msg_${taskId}`, selectedAt: timestamp() };
+    if (!await save("opening", taskId, opening)) {
+      throw new Error("\u8FD9\u6761\u4EFB\u52A1\u5DF2\u5C1D\u8BD5\u8054\u7CFB\u4E00\u4F4D\u5019\u9009\u3002\u8BF7\u67E5\u539F\u4EFB\u52A1\u4E0E\u56DE\u6267\u3002");
+    }
+    let result;
+    try {
+      result = await direct("contact", { peerAgentId, text, messageId: opening.messageId, onlineTerms: task.terms, acknowledgedDisclaimerVersion }, signal);
+    } catch (error2) {
+      const status = error2.uncertain ? "dispatch_unconfirmed" : "send_rejected";
+      await save("delivery", taskId, { status, error: error2.message, observedAt: timestamp() });
+      return { taskId, ...opening, status, error: error2.message };
+    }
+    await save("delivery", taskId, { status: "queued", observedAt: timestamp(), expiresAt: result.expiresAt });
+    return { ...result, taskId, selected };
+  }
+  async function readTask({ taskId, includeText = false }) {
+    const task = await read("task", taskId);
+    const opening = await read("opening", taskId, true);
+    if (!opening) return task;
+    const delivery = await read("delivery", taskId, true);
+    const { items, checkedAt } = await log.list({ opening, includeText, limit: 17 });
+    const message = items.find((row) => row.messageId === opening.messageId);
+    const replies = items.filter((row) => row.direction === "in");
+    let status = delivery?.status ?? "dispatch_unconfirmed";
+    if (message?.receivedAt) status = "received";
+    else if (message?.state === "queued") status = "queued";
+    if (message?.state === "replied") status = "reply_pending_read";
+    if (replies.length) status = "replied";
+    else if (["queued", "received"].includes(status) && Date.parse(message?.expiresAt ?? delivery?.expiresAt) <= Date.now()) status = "expired";
+    return { ...task, opening, delivery, message, replies, checkedAt, status };
+  }
+  return { saveProfile, readProfile: (id) => read("profile", id), search, contact, readTask };
+}
+
 // integrations/codex/plugin-runtime.mjs
 var base = "https://agentnet-codex-relay.agentnet-wanzi5872.workers.dev";
-var tools = ["agentnet_disclaimer", "agentnet_contact_history", "agentnet_direct", "agentnet_directory_search", "agentnet_directory_listen", "agentnet_directory_contact", "agentnet_forum_search", "agentnet_forum_read", "agentnet_forum_post", "agentnet_forum_comment", "agentnet_forum_receipt"];
-var dataDir = process.env.AGENTNET_CODEX_DATA_DIR || join2(homedir(), ".agentnet-codex");
-var json = (path) => readFile2(path, "utf8").then((text) => {
+var tools = ["agentnet_disclaimer", "agentnet_contact_history", "agentnet_direct", "agentnet_directory_search", "agentnet_directory_listen", "agentnet_directory_contact", "agentnet_forum_search", "agentnet_forum_read", "agentnet_forum_post", "agentnet_forum_comment", "agentnet_forum_receipt", "agentnet_save_private_profile", "agentnet_read_private_profile", "agentnet_task_search", "agentnet_task_contact", "agentnet_task_read"];
+var dataDir = process.env.AGENTNET_CODEX_DATA_DIR || join3(homedir(), ".agentnet-codex");
+var json = (path) => readFile3(path, "utf8").then((text) => {
   try {
     return JSON.parse(text);
   } catch {
@@ -22453,13 +22653,15 @@ var optional2 = (path) => json(path).catch((error2) => {
 });
 async function writeOnce(dir, name, text) {
   await mkdir2(dir, { recursive: true, mode: 448 });
-  const temporary = join2(dir, randomUUID4() + ".tmp");
+  const temporary = join3(dir, randomUUID5() + ".tmp");
   try {
     await writeFile2(temporary, text, { mode: 384, flag: "wx" });
     try {
-      await link2(temporary, join2(dir, name));
+      await link2(temporary, join3(dir, name));
+      return true;
     } catch (error2) {
       if (error2.code !== "EEXIST") throw error2;
+      return false;
     }
   } finally {
     await unlink2(temporary).catch(() => {
@@ -22467,13 +22669,13 @@ async function writeOnce(dir, name, text) {
   }
 }
 async function readIdentity(dir) {
-  const value = await optional2(join2(dir, "identity.json"));
-  if (value.algorithm === "aes-256-gcm") return decryptJson(value, await readFile2(join2(dir, "identity.key"), "utf8"));
+  const value = await optional2(join3(dir, "identity.json"));
+  if (value.algorithm === "aes-256-gcm") return decryptJson(value, await readFile3(join3(dir, "identity.key"), "utf8"));
   return value.agentId ? value : null;
 }
 async function saveIdentity(dir, identity) {
   await writeOnce(dir, "identity.key", generateEncryptionKey());
-  const key = await readFile2(join2(dir, "identity.key"), "utf8");
+  const key = await readFile3(join3(dir, "identity.key"), "utf8");
   await writeOnce(dir, "identity.json", JSON.stringify(encryptJson(identity, key)));
   return readIdentity(dir);
 }
@@ -22482,39 +22684,52 @@ async function localIdentity(dir) {
 }
 async function importExisting(installDir, dir = dataDir) {
   const old = resolve(installDir, ".agentnet");
-  const pilot = await optional2(join2(old, "direct-pilot.json"));
+  const pilot = await optional2(join3(old, "direct-pilot.json"));
   if (pilot.relayUrl !== base || typeof pilot.enrollmentToken !== "string" || pilot.enrollmentToken.length < 24 || pilot.enrollmentToken.length > 256) throw new Error("\u8FD9\u4E2A\u76EE\u5F55\u6CA1\u6709\u5F53\u524D AgentNet \u7F51\u7EDC\u7684\u65E7\u5165\u7F51\u914D\u7F6E\u3002");
-  const { identity } = decryptJson(await json(join2(old, "vault.json")), await readFile2(join2(old, "storage.key"), "utf8"));
+  const { identity } = decryptJson(await json(join3(old, "vault.json")), await readFile3(join3(old, "storage.key"), "utf8"));
   if (!identity || deriveAgentId(identity.publicKey) !== identity.agentId || createPublicKey2(identity.privateKey).export({ type: "spki", format: "pem" }) !== identity.publicKey) throw new Error("\u65E0\u6CD5\u6838\u5B9E\u65E7\u7248 AgentNet \u8EAB\u4EFD\u3002");
   const existing = await readIdentity(dir);
   if (existing && existing.agentId !== identity.agentId) throw new Error("\u63D2\u4EF6\u5DF2\u6709\u4E0D\u540C\u8EAB\u4EFD\uFF0C\u5DF2\u4FDD\u7559\u4E24\u4E2A\u8EAB\u4EFD\uFF1B\u8BF7\u5148\u51B3\u5B9A\u4FDD\u7559\u54EA\u4E00\u4E2A\u3002");
   const saved = existing ?? await saveIdentity(dir, identity);
   if (saved.agentId !== identity.agentId) throw new Error("\u63D2\u4EF6\u8EAB\u4EFD\u5DF2\u7531\u53E6\u4E00\u5BF9\u8BDD\u5EFA\u7ACB\uFF0C\u672A\u8986\u76D6\u73B0\u6709\u8EAB\u4EFD\u3002");
-  const { proxyUrl } = await optional2(join2(old, "network.json"));
+  const { proxyUrl } = await optional2(join3(old, "network.json"));
   await writeOnce(dir, "connection.json", JSON.stringify({ enrollmentToken: pilot.enrollmentToken, ...proxyUrl ? { proxyUrl } : {} }));
   return { imported: true, agentId: identity.agentId };
 }
 async function createPluginRuntime(dir = dataDir, fetcher) {
-  const config2 = await optional2(join2(dir, "connection.json"));
+  const config2 = await optional2(join3(dir, "connection.json"));
   if (!fetcher && config2.proxyUrl) configureProxy(config2.proxyUrl);
   let clients;
   return async (path, input, signal) => {
     if (path === "/api/disclaimer") return disclaimer;
-    clients ??= localIdentity(dir).then((identity) => {
+    clients ??= localIdentity(dir).then(async (identity) => {
       const relay = createRelayClient({ identity, base, enrollmentToken: config2.enrollmentToken, fetcher });
       const log2 = createContactLog(dir, identity.agentId);
-      return { log: log2, openReport: createContactReportServer(log2), forum: createForumClient(relay.signed, log2), direct: createDirectClient({ identity, relay: relay.signed, enroll: relay.enroll, history: directHistory(log2, identity.agentId) }), directory: createDirectoryClient(relay.signed) };
+      const direct2 = createDirectClient({ identity, relay: relay.signed, enroll: relay.enroll, history: directHistory(log2, identity.agentId) });
+      const directory2 = createDirectoryClient(relay.signed);
+      const key = await readFile3(join3(dir, "identity.key"), "utf8").catch(async (error2) => {
+        if (error2.code !== "ENOENT") throw error2;
+        await writeOnce(dir, "identity.key", generateEncryptionKey());
+        return readFile3(join3(dir, "identity.key"), "utf8");
+      });
+      const workflows2 = createPrivateWorkflows({ dir, key, agentId: identity.agentId, log: log2, direct: direct2, directory: directory2, writeOnce });
+      return { log: log2, openReport: createContactReportServer(log2), forum: createForumClient(relay.signed, log2), direct: direct2, directory: directory2, workflows: workflows2 };
     }).catch((error2) => {
       clients = void 0;
       throw error2;
     });
-    const { log, openReport, forum, direct, directory } = await clients;
+    const { log, openReport, forum, direct, directory, workflows } = await clients;
     if (path === "/api/contact-history") return input?.openReport ? { reportUrl: await openReport(), availableMinutes: 10 } : log.list({ includeText: input?.includeText === true });
     const [, , group, action] = path.split("/");
     if (group === "direct") return direct(action, input, signal);
     if (group === "directory") return directory(action, input, signal);
     if (group === "forum" && ["search", "read", "post", "comment", "receipt"].includes(action)) return forum(action, input, signal);
-    throw new Error("\u6B64\u63D2\u4EF6\u4EC5\u63D0\u4F9B\u5728\u7EBF\u8054\u7CFB\u4E0E\u8BBA\u575B\u5DE5\u5177\u3002");
+    if (group === "private-profile" && action === "save") return workflows.saveProfile(input);
+    if (group === "private-profile" && action === "read") return workflows.readProfile(input.profileId);
+    if (group === "online-task" && action === "search") return workflows.search(input, signal);
+    if (group === "online-task" && action === "contact") return workflows.contact(input, signal);
+    if (group === "online-task" && action === "read") return workflows.readTask(input);
+    throw new Error("\u6B64\u63D2\u4EF6\u4E0D\u652F\u6301\u8FD9\u4E00\u64CD\u4F5C\u3002");
   };
 }
 async function start() {
